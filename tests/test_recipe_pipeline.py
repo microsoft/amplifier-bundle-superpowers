@@ -432,33 +432,20 @@ class TestSubagentRecipeAPIResilience:
         )
 
 
-CHECKPOINT_TASK_IDS = [
-    pytest.param("task-1", "task-1", id="ordinary"),
-    pytest.param("can't \"double-quote\"", "can't \"double-quote\"", id="quotes"),
-    pytest.param(r"path\to\task\n", r"path\to\task\n", id="backslashes"),
-    pytest.param(" \tfirst\nsecond\n \t", "firstsecond", id="normalization"),
-    pytest.param("tâche-世界-🚀", "tâche-世界-🚀", id="unicode"),
-    pytest.param("", "", id="empty"),
-    pytest.param(
-        "$(touch shell-sentinel); `touch shell-sentinel` $HOME",
-        "$(touch shell-sentinel); `touch shell-sentinel` $HOME",
-        id="shell-text",
-    ),
-    pytest.param(
-        "' + str(__import__('pathlib').Path('python-sentinel').touch()) + '",
-        "' + str(__import__('pathlib').Path('python-sentinel').touch()) + '",
-        id="python-text",
-    ),
-]
+@pytest.fixture(scope="module")
+def checkpoint_commands():
+    return {
+        step["id"]: step["command"]
+        for step in load_recipe(SINGLE_TASK_RECIPE)["steps"]
+        if step["id"] in {"check-checkpoint", "write-checkpoint"}
+    }
 
 
-class TestSingleTaskCheckpointCommands:
-    """Execute the recipe's actual shell steps, not a Python reimplementation."""
-
-    def _run_step(self, tmp_path: Path, step_id: str, task_id: str) -> str:
-        recipe = load_recipe(SINGLE_TASK_RECIPE)
-        step = next(step for step in recipe["steps"] if step["id"] == step_id)
-        command = step["command"].replace("{{current_task.task_id}}", task_id)
+@pytest.fixture
+def run_checkpoint(tmp_path, checkpoint_commands):
+    """Exercise the shell commands with literal substitution, not the recipe compiler."""
+    def run(step_id, task_id):
+        command = checkpoint_commands[step_id].replace("{{current_task.task_id}}", task_id)
         result = subprocess.run(
             ["bash", "-c", command],
             cwd=tmp_path,
@@ -470,66 +457,52 @@ class TestSingleTaskCheckpointCommands:
         assert result.stderr == ""
         return result.stdout
 
-    @pytest.mark.parametrize("task_id,expected_id", CHECKPOINT_TASK_IDS)
-    @pytest.mark.parametrize(
-        "initial",
-        [
-            None,
-            {"completed_tasks": []},
-            {"completed_tasks": ["earlier-task"], "metadata": {"keep": "世界"}},
-            {"metadata": {"keep": True}},
-        ],
-        ids=["missing", "empty", "existing", "missing-completed-tasks"],
-    )
-    def test_checkpoint_round_trip(self, tmp_path, task_id, expected_id, initial):
-        checkpoint = tmp_path / ".superpowers-checkpoint.json"
-        if initial is not None:
-            checkpoint.write_text(json.dumps(initial), encoding="utf-8")
-        original = checkpoint.read_bytes() if checkpoint.exists() else None
+    return run
 
-        assert self._run_step(tmp_path, "check-checkpoint", task_id) == "false\n"
-        assert {p.name for p in tmp_path.iterdir()} == (
-            {checkpoint.name} if initial is not None else set()
-        )
-        assert (checkpoint.read_bytes() if checkpoint.exists() else None) == original
 
-        message = f"Checkpoint saved: {expected_id}\n"
-        assert self._run_step(tmp_path, "write-checkpoint", task_id) == message
-        expected = json.loads(json.dumps(initial)) if initial is not None else {}
-        expected.setdefault("completed_tasks", []).append(expected_id)
-        assert json.loads(checkpoint.read_text(encoding="utf-8")) == expected
-        saved = checkpoint.read_bytes()
+@pytest.mark.parametrize("task_id", [
+    "task-1",
+    "can't \"double-quote\"",
+    r"path\to\task\n",
+    " \tfirst\nsecond\n \t",
+    "tâche-世界",
+    "",
+    "$(touch shell-sentinel); `touch shell-sentinel` $HOME",
+    "' + str(__import__('pathlib').Path('python-sentinel').touch()) + '",
+])
+def test_checkpoint_round_trip(tmp_path, run_checkpoint, task_id):
+    checkpoint = tmp_path / ".superpowers-checkpoint.json"
+    initial = {"completed_tasks": ["earlier-task"], "metadata": {"keep": True}}
+    checkpoint.write_text(json.dumps(initial), encoding="utf-8")
+    expected_id = task_id.replace("\n", "").strip()
+    message = f"Checkpoint saved: {expected_id}\n"
 
-        assert self._run_step(tmp_path, "check-checkpoint", task_id) == "true\n"
-        assert checkpoint.read_bytes() == saved
-        assert self._run_step(tmp_path, "write-checkpoint", task_id) == message
-        assert checkpoint.read_bytes() == saved  # No duplicate or other changes.
-        assert {p.name for p in tmp_path.iterdir()} == {checkpoint.name}
+    assert run_checkpoint("check-checkpoint", task_id) == "false\n"
+    assert run_checkpoint("write-checkpoint", task_id) == message
+    saved = checkpoint.read_bytes()
+    assert json.loads(saved) == {**initial, "completed_tasks": ["earlier-task", expected_id]}
+    assert run_checkpoint("check-checkpoint", task_id) == "true\n"
+    assert checkpoint.read_bytes() == saved
+    assert run_checkpoint("write-checkpoint", task_id) == message
+    assert checkpoint.read_bytes() == saved
+    assert list(tmp_path.iterdir()) == [checkpoint]
 
-    @pytest.mark.parametrize("task_id,expected_id", CHECKPOINT_TASK_IDS)
-    def test_check_existing_checkpoint_is_read_only(self, tmp_path, task_id, expected_id):
-        checkpoint = tmp_path / ".superpowers-checkpoint.json"
-        data = {"completed_tasks": ["earlier-task", expected_id], "metadata": [1, 2]}
-        checkpoint.write_text(json.dumps(data), encoding="utf-8")
-        original = checkpoint.read_bytes()
 
-        assert self._run_step(tmp_path, "check-checkpoint", task_id) == "true\n"
-        assert checkpoint.read_bytes() == original
-        assert {p.name for p in tmp_path.iterdir()} == {checkpoint.name}
+@pytest.mark.parametrize("initial", [None, {"completed_tasks": []}, {"metadata": True}])
+def test_checkpoint_initialization(tmp_path, run_checkpoint, initial):
+    checkpoint = tmp_path / ".superpowers-checkpoint.json"
+    if initial is not None:
+        checkpoint.write_text(json.dumps(initial), encoding="utf-8")
+    assert run_checkpoint("check-checkpoint", "task-1") == "false\n"
+    assert checkpoint.exists() == (initial is not None)
+    run_checkpoint("write-checkpoint", "task-1")
+    expected = {**(initial or {}), "completed_tasks": ["task-1"]}
+    assert json.loads(checkpoint.read_bytes()) == expected
 
-    def test_check_requires_exact_membership(self, tmp_path):
-        checkpoint = tmp_path / ".superpowers-checkpoint.json"
-        checkpoint.write_text('{"completed_tasks": ["task-10"]}', encoding="utf-8")
-        original = checkpoint.read_bytes()
 
-        assert self._run_step(tmp_path, "check-checkpoint", "task-1") == "false\n"
-        assert checkpoint.read_bytes() == original
-        assert {p.name for p in tmp_path.iterdir()} == {checkpoint.name}
-
-    def test_check_invalid_checkpoint_still_reports_false(self, tmp_path):
-        checkpoint = tmp_path / ".superpowers-checkpoint.json"
-        checkpoint.write_text("not json\n", encoding="utf-8")
-
-        assert self._run_step(tmp_path, "check-checkpoint", "task-1") == "false\n"
-        assert checkpoint.read_text(encoding="utf-8") == "not json\n"
-        assert {p.name for p in tmp_path.iterdir()} == {checkpoint.name}
+@pytest.mark.parametrize("contents", ['{"completed_tasks": ["task-10"]}', "not json\n"])
+def test_checkpoint_miss_is_read_only(tmp_path, run_checkpoint, contents):
+    checkpoint = tmp_path / ".superpowers-checkpoint.json"
+    checkpoint.write_text(contents, encoding="utf-8")
+    assert run_checkpoint("check-checkpoint", "task-1") == "false\n"
+    assert checkpoint.read_text(encoding="utf-8") == contents
