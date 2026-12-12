@@ -74,12 +74,13 @@ steps:
       {{current_task.task_id}}
       TASKID_DELIM
       )
-      if [ -f ".superpowers-checkpoint.json" ] && python3 -c "
+      if [ -f ".superpowers-checkpoint.json" ] && python3 - "$TASK_ID" 2>/dev/null <<'PYTHON'
       import json, sys
       with open('.superpowers-checkpoint.json') as f:
           data = json.load(f)
-      sys.exit(0 if '$TASK_ID' in data.get('completed_tasks', []) else 1)
-      " 2>/dev/null; then
+      sys.exit(0 if sys.argv[1] in data.get('completed_tasks', []) else 1)
+      PYTHON
+      then
         echo "true"
       else
         echo "false"
@@ -515,17 +516,17 @@ steps:
       if [ ! -f ".superpowers-checkpoint.json" ]; then
         echo '{"completed_tasks": []}' > .superpowers-checkpoint.json
       fi
-      python3 -c "
-      import json
+      python3 - "$TASK_ID" <<'PYTHON'
+      import json, sys
       with open('.superpowers-checkpoint.json', 'r') as f:
           data = json.load(f)
-      task_id = '$TASK_ID'
+      task_id = sys.argv[1]
       if task_id not in data.get('completed_tasks', []):
           data.setdefault('completed_tasks', []).append(task_id)
       with open('.superpowers-checkpoint.json', 'w') as f:
           json.dump(data, f, indent=2)
       print(f'Checkpoint saved: {task_id}')
-      "
+      PYTHON
 
   # --- 2e: Generate/update project briefing (self-caching) ---
   - id: "update-project-briefing"

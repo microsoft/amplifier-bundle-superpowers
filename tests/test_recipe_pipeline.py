@@ -4,11 +4,16 @@ The recipe MUST implement: for each task → implement → spec-review loop → 
 It must NOT use the batch-all-then-review-all anti-pattern (three separate foreach loops).
 """
 
-import yaml
+import json
+import subprocess
 from pathlib import Path
+
+import pytest
+import yaml
 
 RECIPES_DIR = Path(__file__).parent.parent / "recipes"
 SUBAGENT_RECIPE = RECIPES_DIR / "subagent-driven-development.yaml"
+SINGLE_TASK_RECIPE = RECIPES_DIR / "single-task-pipeline.yaml"
 FULL_CYCLE_RECIPE = RECIPES_DIR / "superpowers-full-development-cycle.yaml"
 EXECUTING_PLANS_RECIPE = RECIPES_DIR / "executing-plans.yaml"
 
@@ -425,3 +430,79 @@ class TestSubagentRecipeAPIResilience:
             f"got {step.get('on_error')!r}. "
             "Non-critical prep steps must not fail the whole recipe."
         )
+
+
+@pytest.fixture(scope="module")
+def checkpoint_commands():
+    return {
+        step["id"]: step["command"]
+        for step in load_recipe(SINGLE_TASK_RECIPE)["steps"]
+        if step["id"] in {"check-checkpoint", "write-checkpoint"}
+    }
+
+
+@pytest.fixture
+def run_checkpoint(tmp_path, checkpoint_commands):
+    """Exercise the shell commands with literal substitution, not the recipe compiler."""
+    def run(step_id, task_id):
+        command = checkpoint_commands[step_id].replace("{{current_task.task_id}}", task_id)
+        result = subprocess.run(
+            ["bash", "-c", command],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        return result.stdout
+
+    return run
+
+
+@pytest.mark.parametrize("task_id", [
+    "task-1",
+    "can't \"double-quote\"",
+    r"path\to\task\n",
+    " \tfirst\nsecond\n \t",
+    "tâche-世界",
+    "",
+    "$(touch shell-sentinel); `touch shell-sentinel` $HOME",
+    "' + str(__import__('pathlib').Path('python-sentinel').touch()) + '",
+])
+def test_checkpoint_round_trip(tmp_path, run_checkpoint, task_id):
+    checkpoint = tmp_path / ".superpowers-checkpoint.json"
+    initial = {"completed_tasks": ["earlier-task"], "metadata": {"keep": True}}
+    checkpoint.write_text(json.dumps(initial), encoding="utf-8")
+    expected_id = task_id.replace("\n", "").strip()
+    message = f"Checkpoint saved: {expected_id}\n"
+
+    assert run_checkpoint("check-checkpoint", task_id) == "false\n"
+    assert run_checkpoint("write-checkpoint", task_id) == message
+    saved = checkpoint.read_bytes()
+    assert json.loads(saved) == {**initial, "completed_tasks": ["earlier-task", expected_id]}
+    assert run_checkpoint("check-checkpoint", task_id) == "true\n"
+    assert checkpoint.read_bytes() == saved
+    assert run_checkpoint("write-checkpoint", task_id) == message
+    assert checkpoint.read_bytes() == saved
+    assert list(tmp_path.iterdir()) == [checkpoint]
+
+
+@pytest.mark.parametrize("initial", [None, {"completed_tasks": []}, {"metadata": True}])
+def test_checkpoint_initialization(tmp_path, run_checkpoint, initial):
+    checkpoint = tmp_path / ".superpowers-checkpoint.json"
+    if initial is not None:
+        checkpoint.write_text(json.dumps(initial), encoding="utf-8")
+    assert run_checkpoint("check-checkpoint", "task-1") == "false\n"
+    assert checkpoint.exists() == (initial is not None)
+    run_checkpoint("write-checkpoint", "task-1")
+    expected = {**(initial or {}), "completed_tasks": ["task-1"]}
+    assert json.loads(checkpoint.read_bytes()) == expected
+
+
+@pytest.mark.parametrize("contents", ['{"completed_tasks": ["task-10"]}', "not json\n"])
+def test_checkpoint_miss_is_read_only(tmp_path, run_checkpoint, contents):
+    checkpoint = tmp_path / ".superpowers-checkpoint.json"
+    checkpoint.write_text(contents, encoding="utf-8")
+    assert run_checkpoint("check-checkpoint", "task-1") == "false\n"
+    assert checkpoint.read_text(encoding="utf-8") == contents
